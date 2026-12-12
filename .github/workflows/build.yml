@@ -1,0 +1,96 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      BUILD_NUMBER: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Sign every build with the same key so new versions install over old ones.
+      # If the repo has a SIGNING_KEYSTORE_BASE64 secret, that key is used.
+      # Otherwise a key is generated once and kept in the Actions cache.
+      - name: Restore signing key cache
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/signing
+          key: alias-game-signing-key-v1
+
+      - name: Prepare signing key
+        if: ${{ github.event_name != 'pull_request' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        run: |
+          mkdir -p ~/signing
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > ~/signing/secret.jks
+            {
+              echo "SIGNING_STORE_FILE=$HOME/signing/secret.jks"
+              echo "SIGNING_STORE_PASSWORD=$KEYSTORE_PASSWORD"
+              echo "SIGNING_KEY_PASSWORD=$KEYSTORE_PASSWORD"
+              echo "SIGNING_KEY_ALIAS=$KEY_ALIAS"
+            } >> "$GITHUB_ENV"
+          else
+            if [ ! -f ~/signing/cached.jks ]; then
+              keytool -genkeypair -keystore ~/signing/cached.jks -alias aliasgame \
+                -keyalg RSA -keysize 2048 -validity 10000 \
+                -storepass aliasgame -keypass aliasgame -dname "CN=Alias Game"
+            fi
+            {
+              echo "SIGNING_STORE_FILE=$HOME/signing/cached.jks"
+              echo "SIGNING_STORE_PASSWORD=aliasgame"
+              echo "SIGNING_KEY_PASSWORD=aliasgame"
+              echo "SIGNING_KEY_ALIAS=aliasgame"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: Build APK
+        run: ./gradlew :composeApp:assembleRelease --stacktrace
+
+      - name: Rename APK
+        run: |
+          mkdir -p out
+          cp composeApp/build/outputs/apk/release/*.apk "out/alias-game-${BUILD_NUMBER}.apk"
+          ls -la out
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alias-game-apk-${{ github.run_number }}
+          path: out/*.apk
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: תסביר! build ${{ github.run_number }}
+          body: |
+            Download the APK below and open it on your Android phone to install.
+            Commit: ${{ github.sha }}
+          files: out/*.apk
+          make_latest: true
